@@ -194,8 +194,9 @@ class SentimentBot:
             self._analyzed_tokens.add(token.address)
 
             if analysis.action == "BUY" and analysis.score >= self.config.analyzer.min_score_to_buy:
-                await self._execute_buy(token, analysis)
-                await self._notify_buy_signal(token, analysis)
+                bought = await self._execute_buy(token, analysis)
+                if bought or not self.trader:
+                    await self._notify_buy_signal(token, analysis)
             else:
                 logger.info(
                     "SKIP %s: score=%.2f action=%s reason=%s",
@@ -363,14 +364,14 @@ class SentimentBot:
             except Exception as exc:
                 logger.warning("Error checking position %s: %s", trade.token_symbol, exc)
 
-    async def _execute_buy(self, token: TokenInfo, analysis: AnalysisResult) -> None:
+    async def _execute_buy(self, token: TokenInfo, analysis: AnalysisResult) -> bool:
         amount_usd = min(
             self.config.trading.max_position_usd,
             self.config.trading.total_budget_usd - self.portfolio.open_positions_value,
         )
         if amount_usd < 1.0:
             logger.info("Insufficient budget for new position")
-            return
+            return False
 
         logger.info(
             "BUY SIGNAL: %s (score=%.2f, confidence=%.2f) — investing $%.2f",
@@ -385,11 +386,11 @@ class SentimentBot:
             sol_price = await self.trader.get_sol_price_usd()
             if sol_price <= 0:
                 logger.error("Cannot get SOL price, aborting buy")
-                return
+                return False
             result = await self.trader.buy_token(token.address, amount_usd, sol_price)
             if not result.success:
                 logger.error("Buy failed: %s", result.error)
-                return
+                return False
             tx_sig = result.tx_signature
 
         trade = Trade(
@@ -414,6 +415,7 @@ class SentimentBot:
             token.price_usd,
             tx_sig[:20] if len(tx_sig) > 20 else tx_sig,
         )
+        return True
 
     async def _notify_buy_signal(
         self, token: TokenInfo, analysis: AnalysisResult
@@ -499,6 +501,10 @@ class SentimentBot:
 
     def _active_sources(self) -> list[str]:
         sources = ["DEX Screener"]
+        if hasattr(self, "pumpfun") and self.pumpfun:
+            sources.append("Pump.fun")
+        if hasattr(self, "reddit") and self.reddit:
+            sources.append("Reddit")
         if self.telegram:
             sources.append("Telegram")
         return sources

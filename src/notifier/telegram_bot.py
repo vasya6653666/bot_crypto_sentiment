@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import logging
 
 import httpx
@@ -91,17 +92,21 @@ class TelegramNotifier:
             "EXTREME": "\U0001f534",
         }.get(risk_level, "\u26aa")
 
-        flags_text = ""
-        if green_flags:
-            flags_text += "\n\U0001f7e2 " + " | ".join(green_flags[:3])
-        if red_flags:
-            flags_text += "\n\U0001f534 " + " | ".join(red_flags[:3])
-
         short_addr = f"{address[:6]}...{address[-4:]}"
         dexscreener_url = f"https://dexscreener.com/solana/{address}"
+        safe_reasoning = html.escape(reasoning[:200])
+        safe_symbol = html.escape(symbol)
+
+        safe_green = [html.escape(f) for f in green_flags[:3]]
+        safe_red = [html.escape(f) for f in red_flags[:3]]
+        flags_text = ""
+        if safe_green:
+            flags_text += "\n\U0001f7e2 " + " | ".join(safe_green)
+        if safe_red:
+            flags_text += "\n\U0001f534 " + " | ".join(safe_red)
 
         return (
-            f"\U0001f4e2 <b>SIGNAL: ${symbol}</b>\n"
+            f"\U0001f4e2 <b>SIGNAL: ${safe_symbol}</b>\n"
             f"\n"
             f"\U0001f4b0 Price: <code>${price_usd:.10f}</code>\n"
             f"\U0001f4ca Score: <b>{score:.2f}</b> / 1.0\n"
@@ -114,10 +119,10 @@ class TelegramNotifier:
             f"\U0001f4c9 Change 1h: {price_change_1h:+.1f}%\n"
             f"{flags_text}\n"
             f"\n"
-            f"\U0001f4dd {reasoning[:200]}\n"
+            f"\U0001f4dd {safe_reasoning}\n"
             f"\n"
             f"\U0001f517 <a href=\"{dexscreener_url}\">{short_addr}</a>"
-            f"{f' | Source: {source}' if source else ''}\n"
+            f"{f' | Source: {html.escape(source)}' if source else ''}\n"
             f"\n"
             f"<code>{address}</code>"
         )
@@ -133,13 +138,15 @@ class TelegramNotifier:
     ) -> str:
         emoji = "\U0001f4b0" if pnl_usd >= 0 else "\U0001f4a9"
         action = "TAKE PROFIT" if "tp" in reason else "STOP LOSS"
+        safe_symbol = html.escape(symbol)
+        safe_reason = html.escape(reason)
         return (
-            f"{emoji} <b>{action}: ${symbol}</b>\n"
+            f"{emoji} <b>{action}: ${safe_symbol}</b>\n"
             f"\n"
             f"Entry: <code>${entry_price:.10f}</code>\n"
             f"Exit: <code>${exit_price:.10f}</code>\n"
             f"P&L: <b>${pnl_usd:+.4f}</b> ({pnl_pct:+.1f}%)\n"
-            f"Reason: {reason}"
+            f"Reason: {safe_reason}"
         )
 
     def format_startup(
