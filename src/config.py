@@ -80,6 +80,13 @@ class RedditConfig:
 
 
 @dataclass
+class NotifierConfig:
+    bot_token: str = ""
+    chat_id: str = ""
+    enabled: bool = True
+
+
+@dataclass
 class BotConfig:
     trading: TradingConfig = field(default_factory=TradingConfig)
     solana: SolanaConfig = field(default_factory=SolanaConfig)
@@ -88,6 +95,7 @@ class BotConfig:
     dexscreener: DexScreenerConfig = field(default_factory=DexScreenerConfig)
     pumpfun: PumpfunConfig = field(default_factory=PumpfunConfig)
     reddit: RedditConfig = field(default_factory=RedditConfig)
+    notifier: NotifierConfig = field(default_factory=NotifierConfig)
     scan_interval_seconds: int = 60
     log_level: str = "INFO"
     db_path: str = "data/trades.json"
@@ -114,6 +122,12 @@ class BotConfig:
         cfg.reddit.client_secret = os.getenv(
             "REDDIT_CLIENT_SECRET", cfg.reddit.client_secret
         )
+        cfg.notifier.bot_token = os.getenv(
+            "TELEGRAM_BOT_TOKEN", cfg.notifier.bot_token
+        )
+        cfg.notifier.chat_id = os.getenv(
+            "TELEGRAM_CHAT_ID", cfg.notifier.chat_id
+        )
         return cfg
 
     @classmethod
@@ -131,6 +145,8 @@ class BotConfig:
         reddit_raw = raw.get("reddit", {})
         reddit = RedditConfig(**reddit_raw)
 
+        notifier = NotifierConfig(**raw.get("notifier", {}))
+
         return cls(
             trading=trading,
             solana=solana,
@@ -139,6 +155,7 @@ class BotConfig:
             dexscreener=dexscreener,
             pumpfun=pumpfun,
             reddit=reddit,
+            notifier=notifier,
             scan_interval_seconds=raw.get("scan_interval_seconds", 60),
             log_level=raw.get("log_level", "INFO"),
             db_path=raw.get("db_path", "data/trades.json"),
