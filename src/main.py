@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from src.analyzer.sentiment import AnalysisResult, SentimentAnalyzer
+from src.config import BotConfig
+from src.scrapers.dexscreener import DexScreenerScraper, TokenInfo
+from src.scrapers.telegram_scraper import TelegramScraper, TokenMention
+from src.trader.jupiter import JupiterTrader
+from src.utils.db import Portfolio, Trade
+from src.utils.logger import setup_logger
+
+logger = logging.getLogger("sentiment_bot")
+
+
+class SentimentBot:
+    def __init__(self, config: BotConfig) -> None:
+        self.config = config
+        self.portfolio = Portfolio.load(config.db_path)
+        self._running = False
+
+        self.dex_scraper = DexScreenerScraper(
+            chain=config.dexscreener.chain,
+            min_liquidity=config.dexscreener.min_liquidity_usd,
+            min_volume=config.dexscreener.min_volume_24h_usd,
+            max_age_hours=config.dexscreener.max_token_age_hours,
+        )
+
+        self.analyzer = SentimentAnalyzer(
+            api_key=config.analyzer.anthropic_api_key,
+            model=config.analyzer.model,
+        )
+
+        self.telegram: TelegramScraper | None = None
+        if config.telegram.api_id and config.telegram.api_hash:
+            self.telegram = TelegramScraper(
+                api_id=config.telegram.api_id,
+                api_hash=config.telegram.api_hash,
+                channels=config.telegram.channels,
+                session_name=config.telegram.session_name,
+            )
+
+        self.trader: JupiterTrader | None = None
+        if config.solana.private_key:
+            self.trader = JupiterTrader(
+                private_key=config.solana.private_key,
+                rpc_url=config.solana.rpc_url,
+                slippage_bps=config.trading.slippage_bps,
+                max_position_usd=config.trading.max_position_usd,
+            )
+
+        self._analyzed_tokens: set[str] = set()
+        self._daily_loss: float = 0.0
+        self._last_trade_time: float = 0.0
+
+    async def start(self) -> None:
+        logger.info("=" * 60)
+        logger.info("Crypto Sentiment Bot starting...")
+        logger.info("=" * 60)
+        self._running = True
+
+        if self.telegram:
+            try:
+                await self.telegram.start()
+                logger.info("Telegram scraper connected")
+            except Exception as exc:
+                logger.warning("Telegram connection failed: %s (continuing without it)", exc)
+                self.telegram = None
+
+        if self.trader:
+            sol_balance = await self.trader.get_sol_balance()
+            sol_price = await self.trader.get_sol_price_usd()
+            logger.info("Wallet balance: %.4f SOL (~$%.2f)", sol_balance, sol_balance * sol_price)
+        else:
+            logger.warning("No Solana private key configured — running in DRY RUN mode")
+
+        self._log_portfolio_status()
+
+        loop = asyncio.get_event_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, self._handle_shutdown)
+
+        logger.info("Starting main loop (interval: %ds)", self.config.scan_interval_seconds)
+        while self._running:
+            try:
+                await self._run_cycle()
+            except Exception as exc:
+                logger.error("Cycle error: %s", exc, exc_info=True)
+            await asyncio.sleep(self.config.scan_interval_seconds)
+
+    async def stop(self) -> None:
+        logger.info("Shutting down...")
+        self._running = False
+        if self.telegram:
+            await self.telegram.stop()
+        await self.dex_scraper.close()
+        if self.trader:
+            await self.trader.close()
+        self.portfolio.save(self.config.db_path)
+        logger.info("Bot stopped. Final P&L: $%.2f", self.portfolio.total_pnl_usd)
+
+    def _handle_shutdown(self) -> None:
+        logger.info("Shutdown signal received")
+        self._running = False
+
+    async def _run_cycle(self) -> None:
+        logger.info("-" * 40)
+        logger.info("Starting scan cycle at %s", datetime.now(timezone.utc).isoformat())
+
+        await self._check_open_positions()
+
+        tokens = await self._discover_tokens()
+        if not tokens:
+            logger.info("No new tokens found this cycle")
+            return
+
+        mentions = await self._gather_mentions(tokens)
+
+        for token in tokens:
+            if token.address in self._analyzed_tokens:
+                continue
+            if not self._can_open_position():
+                logger.info("Cannot open new positions (limits reached)")
+                break
+
+            token_mentions = mentions.get(token.address, [])
+            analysis = await self.analyzer.analyze_token(
+                token,
+                token_mentions,
+                max_tokens=self.config.analyzer.max_tokens,
+            )
+            self._analyzed_tokens.add(token.address)
+
+            if analysis.action == "BUY" and analysis.score >= self.config.analyzer.min_score_to_buy:
+                await self._execute_buy(token, analysis)
+            else:
+                logger.info(
+                    "SKIP %s: score=%.2f action=%s reason=%s",
+                    token.symbol,
+                    analysis.score,
+                    analysis.action,
+                    analysis.reasoning[:80],
+                )
+
+    async def _discover_tokens(self) -> list[TokenInfo]:
+        all_tokens: list[TokenInfo] = []
+        seen: set[str] = set()
+
+        try:
+            trending = await self.dex_scraper.get_trending_tokens()
+            for t in trending:
+                if t.address not in seen:
+                    all_tokens.append(t)
+                    seen.add(t.address)
+        except Exception as exc:
+            logger.warning("Failed to fetch trending tokens: %s", exc)
+
+        try:
+            new_pairs = await self.dex_scraper.get_new_pairs()
+            for t in new_pairs:
+                if t.address not in seen:
+                    all_tokens.append(t)
+                    seen.add(t.address)
+        except Exception as exc:
+            logger.warning("Failed to fetch new pairs: %s", exc)
+
+        already_open = {t.token_address for t in self.portfolio.open_trades}
+        all_tokens = [t for t in all_tokens if t.address not in already_open]
+
+        logger.info("Discovered %d candidate tokens", len(all_tokens))
+        return all_tokens[:20]
+
+    async def _gather_mentions(
+        self, tokens: list[TokenInfo]
+    ) -> dict[str, list[TokenMention]]:
+        mentions_by_address: dict[str, list[TokenMention]] = {}
+
+        if self.telegram:
+            try:
+                all_mentions = await self.telegram.scan_channels()
+                for mention in all_mentions:
+                    addr = mention.token_address
+                    if addr:
+                        if addr not in mentions_by_address:
+                            mentions_by_address[addr] = []
+                        mentions_by_address[addr].append(mention)
+
+                    for token in tokens:
+                        if (
+                            mention.token_symbol
+                            and mention.token_symbol.upper() == token.symbol.upper()
+                        ):
+                            if token.address not in mentions_by_address:
+                                mentions_by_address[token.address] = []
+                            mentions_by_address[token.address].append(mention)
+            except Exception as exc:
+                logger.warning("Telegram scan failed: %s", exc)
+
+        return mentions_by_address
+
+    async def _check_open_positions(self) -> None:
+        if not self.trader:
+            return
+
+        for trade in self.portfolio.open_trades:
+            try:
+                info_list = await self.dex_scraper.get_token_info(trade.token_address)
+                if not info_list:
+                    continue
+                current_price = info_list[0].price_usd
+                if current_price <= 0:
+                    continue
+
+                pnl_pct = ((current_price - trade.entry_price_usd) / trade.entry_price_usd) * 100
+
+                tp_target = trade.entry_price_usd * self.config.trading.take_profit_multiplier
+                if current_price >= tp_target:
+                    logger.info(
+                        "TAKE PROFIT: %s at $%.10f (entry: $%.10f, +%.1f%%)",
+                        trade.token_symbol,
+                        current_price,
+                        trade.entry_price_usd,
+                        pnl_pct,
+                    )
+                    await self._execute_sell(trade, current_price, "closed_tp")
+
+                elif pnl_pct <= -self.config.trading.stop_loss_percent:
+                    logger.info(
+                        "STOP LOSS: %s at $%.10f (entry: $%.10f, %.1f%%)",
+                        trade.token_symbol,
+                        current_price,
+                        trade.entry_price_usd,
+                        pnl_pct,
+                    )
+                    await self._execute_sell(trade, current_price, "closed_sl")
+                    self._daily_loss += abs(trade.position_usd * pnl_pct / 100)
+
+                else:
+                    logger.info(
+                        "HOLD: %s price=$%.10f pnl=%.1f%%",
+                        trade.token_symbol,
+                        current_price,
+                        pnl_pct,
+                    )
+            except Exception as exc:
+                logger.warning("Error checking position %s: %s", trade.token_symbol, exc)
+
+    async def _execute_buy(self, token: TokenInfo, analysis: AnalysisResult) -> None:
+        amount_usd = min(
+            self.config.trading.max_position_usd,
+            self.config.trading.total_budget_usd - self.portfolio.open_positions_value,
+        )
+        if amount_usd < 1.0:
+            logger.info("Insufficient budget for new position")
+            return
+
+        logger.info(
+            "BUY SIGNAL: %s (score=%.2f, confidence=%.2f) — investing $%.2f",
+            token.symbol,
+            analysis.score,
+            analysis.confidence,
+            amount_usd,
+        )
+
+        tx_sig = "DRY_RUN"
+        if self.trader:
+            sol_price = await self.trader.get_sol_price_usd()
+            if sol_price <= 0:
+                logger.error("Cannot get SOL price, aborting buy")
+                return
+            result = await self.trader.buy_token(token.address, amount_usd, sol_price)
+            if not result.success:
+                logger.error("Buy failed: %s", result.error)
+                return
+            tx_sig = result.tx_signature
+
+        trade = Trade(
+            token_address=token.address,
+            token_symbol=token.symbol,
+            entry_price_usd=token.price_usd,
+            amount_tokens=amount_usd / token.price_usd if token.price_usd > 0 else 0,
+            position_usd=amount_usd,
+            entry_tx=tx_sig,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            sentiment_score=analysis.score,
+            analysis_summary=analysis.reasoning[:200],
+        )
+        self.portfolio.add_trade(trade)
+        self.portfolio.save(self.config.db_path)
+        self._last_trade_time = asyncio.get_event_loop().time()
+
+        logger.info(
+            "BOUGHT %s: $%.2f at $%.10f — TX: %s",
+            token.symbol,
+            amount_usd,
+            token.price_usd,
+            tx_sig[:20] if len(tx_sig) > 20 else tx_sig,
+        )
+
+    async def _execute_sell(
+        self, trade: Trade, current_price: float, reason: str
+    ) -> None:
+        tx_sig = "DRY_RUN"
+        if self.trader:
+            result = await self.trader.sell_token(trade.token_address, trade.amount_tokens)
+            if not result.success:
+                logger.error("Sell failed for %s: %s", trade.token_symbol, result.error)
+                return
+            tx_sig = result.tx_signature
+
+        closed = self.portfolio.close_trade(trade.token_address, current_price, tx_sig, reason)
+        if closed:
+            self.portfolio.save(self.config.db_path)
+            logger.info(
+                "SOLD %s: P&L $%.4f (%s) — TX: %s",
+                trade.token_symbol,
+                closed.pnl_usd,
+                reason,
+                tx_sig[:20] if len(tx_sig) > 20 else tx_sig,
+            )
+
+    def _can_open_position(self) -> bool:
+        if len(self.portfolio.open_trades) >= self.config.trading.max_concurrent_positions:
+            return False
+        if self._daily_loss >= self.config.trading.daily_loss_limit_usd:
+            return False
+        if self.portfolio.open_positions_value >= self.config.trading.total_budget_usd:
+            return False
+        loop = asyncio.get_event_loop()
+        elapsed = loop.time() - self._last_trade_time
+        if elapsed < self.config.trading.cooldown_seconds:
+            return False
+        return True
+
+    def _log_portfolio_status(self) -> None:
+        logger.info("Portfolio: %d total trades, %d open positions",
+                     len(self.portfolio.trades), len(self.portfolio.open_trades))
+        logger.info("Open positions value: $%.2f", self.portfolio.open_positions_value)
+        logger.info("Total P&L: $%.2f", self.portfolio.total_pnl_usd)
+
+
+def main() -> None:
+    config_path = Path("config.yaml")
+    if not config_path.exists():
+        print("ERROR: config.yaml not found. Copy config.yaml.example to config.yaml and edit it.")
+        sys.exit(1)
+
+    config = BotConfig.from_env_and_yaml(config_path)
+    setup_logger("sentiment_bot", config.log_level)
+
+    bot = SentimentBot(config)
+
+    async def run() -> None:
+        try:
+            await bot.start()
+        finally:
+            await bot.stop()
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()
