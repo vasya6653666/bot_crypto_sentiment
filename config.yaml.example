@@ -72,6 +72,14 @@ reddit:
     - "SolanaMemeCoins"
   limit_per_subreddit: 25          # Posts to fetch per subreddit
 
+# === TELEGRAM NOTIFICATIONS ===
+# Bot sends signals to your Telegram chat
+# Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID env vars, or put them here
+notifier:
+  bot_token: ""                    # Telegram Bot API token (from @BotFather)
+  chat_id: ""                      # Your chat ID (send /start to your bot, it auto-detects)
+  enabled: true                    # Set false to disable notifications
+
 # === GENERAL ===
 scan_interval_seconds: 60          # How often to scan for new tokens
 log_level: "INFO"                  # DEBUG, INFO, WARNING, ERROR
