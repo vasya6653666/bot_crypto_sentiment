@@ -49,6 +49,29 @@ dexscreener:
   max_token_age_hours: 48          # Only look at tokens < 48h old
   chain: "solana"
 
+# === PUMP.FUN CONFIG ===
+# No API key needed — free public API
+pumpfun:
+  enabled: true                    # Set false to disable Pump.fun scanning
+  min_market_cap_usd: 5000.0      # Skip tokens with < $5k market cap
+  max_age_hours: 48                # Only look at tokens < 48h old
+  limit: 50                        # Max tokens to fetch per request
+
+# === REDDIT CONFIG ===
+# Works without API key (public JSON), but rate-limited.
+# For better access: https://www.reddit.com/prefs/apps -> Create App -> Script
+# Set REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET env vars
+reddit:
+  enabled: true                    # Set false to disable Reddit scanning
+  client_id: ""                    # Reddit app client ID (or REDDIT_CLIENT_ID env var)
+  client_secret: ""                # Reddit app secret (or REDDIT_CLIENT_SECRET env var)
+  subreddits:
+    - "CryptoMoonShots"
+    - "solana"
+    - "memecoin"
+    - "SolanaMemeCoins"
+  limit_per_subreddit: 25          # Posts to fetch per subreddit
+
 # === GENERAL ===
 scan_interval_seconds: 60          # How often to scan for new tokens
 log_level: "INFO"                  # DEBUG, INFO, WARNING, ERROR

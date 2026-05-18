@@ -58,12 +58,36 @@ class DexScreenerConfig:
 
 
 @dataclass
+class PumpfunConfig:
+    enabled: bool = True
+    min_market_cap_usd: float = 5000.0
+    max_age_hours: int = 48
+    limit: int = 50
+
+
+@dataclass
+class RedditConfig:
+    enabled: bool = True
+    client_id: str = ""
+    client_secret: str = ""
+    subreddits: list[str] = field(default_factory=lambda: [
+        "CryptoMoonShots",
+        "solana",
+        "memecoin",
+        "SolanaMemeCoins",
+    ])
+    limit_per_subreddit: int = 25
+
+
+@dataclass
 class BotConfig:
     trading: TradingConfig = field(default_factory=TradingConfig)
     solana: SolanaConfig = field(default_factory=SolanaConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     analyzer: AnalyzerConfig = field(default_factory=AnalyzerConfig)
     dexscreener: DexScreenerConfig = field(default_factory=DexScreenerConfig)
+    pumpfun: PumpfunConfig = field(default_factory=PumpfunConfig)
+    reddit: RedditConfig = field(default_factory=RedditConfig)
     scan_interval_seconds: int = 60
     log_level: str = "INFO"
     db_path: str = "data/trades.json"
@@ -86,6 +110,10 @@ class BotConfig:
         if telegram_api_id:
             cfg.telegram.api_id = int(telegram_api_id)
         cfg.telegram.api_hash = os.getenv("TELEGRAM_API_HASH", cfg.telegram.api_hash)
+        cfg.reddit.client_id = os.getenv("REDDIT_CLIENT_ID", cfg.reddit.client_id)
+        cfg.reddit.client_secret = os.getenv(
+            "REDDIT_CLIENT_SECRET", cfg.reddit.client_secret
+        )
         return cfg
 
     @classmethod
@@ -98,6 +126,10 @@ class BotConfig:
 
         analyzer = AnalyzerConfig(**raw.get("analyzer", {}))
         dexscreener = DexScreenerConfig(**raw.get("dexscreener", {}))
+        pumpfun = PumpfunConfig(**raw.get("pumpfun", {}))
+
+        reddit_raw = raw.get("reddit", {})
+        reddit = RedditConfig(**reddit_raw)
 
         return cls(
             trading=trading,
@@ -105,6 +137,8 @@ class BotConfig:
             telegram=telegram,
             analyzer=analyzer,
             dexscreener=dexscreener,
+            pumpfun=pumpfun,
+            reddit=reddit,
             scan_interval_seconds=raw.get("scan_interval_seconds", 60),
             log_level=raw.get("log_level", "INFO"),
             db_path=raw.get("db_path", "data/trades.json"),

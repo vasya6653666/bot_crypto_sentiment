@@ -10,6 +10,8 @@ from pathlib import Path
 from src.analyzer.sentiment import AnalysisResult, SentimentAnalyzer
 from src.config import BotConfig
 from src.scrapers.dexscreener import DexScreenerScraper, TokenInfo
+from src.scrapers.pumpfun import PumpfunScraper
+from src.scrapers.reddit import RedditScraper
 from src.scrapers.telegram_scraper import TelegramScraper, TokenMention
 from src.trader.jupiter import JupiterTrader
 from src.utils.db import Portfolio, Trade
@@ -35,6 +37,23 @@ class SentimentBot:
             api_key=config.analyzer.anthropic_api_key,
             model=config.analyzer.model,
         )
+
+        self.pumpfun: PumpfunScraper | None = None
+        if config.pumpfun.enabled:
+            self.pumpfun = PumpfunScraper(
+                min_market_cap=config.pumpfun.min_market_cap_usd,
+                max_age_hours=config.pumpfun.max_age_hours,
+                limit=config.pumpfun.limit,
+            )
+
+        self.reddit: RedditScraper | None = None
+        if config.reddit.enabled:
+            self.reddit = RedditScraper(
+                client_id=config.reddit.client_id,
+                client_secret=config.reddit.client_secret,
+                subreddits=config.reddit.subreddits,
+                limit_per_sub=config.reddit.limit_per_subreddit,
+            )
 
         self.telegram: TelegramScraper | None = None
         if config.telegram.api_id and config.telegram.api_hash:
@@ -72,6 +91,15 @@ class SentimentBot:
                 logger.warning("Telegram connection failed: %s (continuing without it)", exc)
                 self.telegram = None
 
+        sources: list[str] = ["DEX Screener"]
+        if self.pumpfun:
+            sources.append("Pump.fun")
+        if self.reddit:
+            sources.append("Reddit")
+        if self.telegram:
+            sources.append("Telegram")
+        logger.info("Active data sources: %s", ", ".join(sources))
+
         if self.trader:
             sol_balance = await self.trader.get_sol_balance()
             sol_price = await self.trader.get_sol_price_usd()
@@ -99,6 +127,10 @@ class SentimentBot:
         if self.telegram:
             await self.telegram.stop()
         await self.dex_scraper.close()
+        if self.pumpfun:
+            await self.pumpfun.close()
+        if self.reddit:
+            await self.reddit.close()
         if self.trader:
             await self.trader.close()
         self.portfolio.save(self.config.db_path)
@@ -169,11 +201,35 @@ class SentimentBot:
         except Exception as exc:
             logger.warning("Failed to fetch new pairs: %s", exc)
 
+        if self.pumpfun:
+            try:
+                pf_tokens = await self.pumpfun.get_trending_coins()
+                pf_tokens += await self.pumpfun.get_king_of_the_hill()
+                for pf in pf_tokens:
+                    if pf.address not in seen:
+                        seen.add(pf.address)
+                        info = await self._pumpfun_to_tokeninfo(pf.address)
+                        if info:
+                            all_tokens.append(info)
+            except Exception as exc:
+                logger.warning("Pump.fun scrape failed: %s", exc)
+
         already_open = {t.token_address for t in self.portfolio.open_trades}
         all_tokens = [t for t in all_tokens if t.address not in already_open]
 
         logger.info("Discovered %d candidate tokens", len(all_tokens))
         return all_tokens[:20]
+
+    async def _pumpfun_to_tokeninfo(
+        self, address: str
+    ) -> TokenInfo | None:
+        try:
+            info_list = await self.dex_scraper.get_token_info(address)
+            if info_list:
+                return info_list[0]
+        except Exception as exc:
+            logger.debug("Could not fetch DEX data for pump.fun token %s: %s", address[:12], exc)
+        return None
 
     async def _gather_mentions(
         self, tokens: list[TokenInfo]
@@ -200,6 +256,37 @@ class SentimentBot:
                             mentions_by_address[token.address].append(mention)
             except Exception as exc:
                 logger.warning("Telegram scan failed: %s", exc)
+
+        if self.reddit:
+            try:
+                reddit_mentions = await self.reddit.scan_subreddits()
+                for rm in reddit_mentions:
+                    tm = TokenMention(
+                        token_symbol=rm.token_symbol,
+                        token_address=rm.token_address,
+                        channel=f"r/{rm.subreddit}",
+                        message_text=(
+                            f"{rm.title} | {rm.body[:200]}"
+                            f" [score:{rm.score} comments:{rm.num_comments}]"
+                        ),
+                        timestamp=rm.timestamp,
+                    )
+                    addr = rm.token_address
+                    if addr:
+                        if addr not in mentions_by_address:
+                            mentions_by_address[addr] = []
+                        mentions_by_address[addr].append(tm)
+
+                    for token in tokens:
+                        if (
+                            rm.token_symbol
+                            and rm.token_symbol.upper() == token.symbol.upper()
+                        ):
+                            if token.address not in mentions_by_address:
+                                mentions_by_address[token.address] = []
+                            mentions_by_address[token.address].append(tm)
+            except Exception as exc:
+                logger.warning("Reddit scan failed: %s", exc)
 
         return mentions_by_address
 
