@@ -139,11 +139,35 @@ class JupiterTrader:
 
         return await self._execute_swap(quote, amount_usd)
 
+    async def get_token_decimals(self, mint: str) -> int:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getAccountInfo",
+            "params": [
+                mint,
+                {"encoding": "jsonParsed"},
+            ],
+        }
+        try:
+            resp = await self._http.post(self.rpc_url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            info = data["result"]["value"]["data"]["parsed"]["info"]
+            return int(info["decimals"])
+        except Exception as exc:
+            logger.warning("Failed to get decimals for %s, defaulting to 9: %s", mint[:12], exc)
+            return 9
+
     async def sell_token(
-        self, token_mint: str, amount_tokens: float, decimals: int = 9
+        self, token_mint: str, amount_tokens: float, decimals: int | None = None
     ) -> SwapResult:
+        if decimals is None:
+            decimals = await self.get_token_decimals(token_mint)
         raw_amount = int(amount_tokens * (10**decimals))
-        logger.info("Selling %.4f of token %s", amount_tokens, token_mint[:12])
+        logger.info(
+            "Selling %.4f of token %s (decimals=%d)", amount_tokens, token_mint[:12], decimals
+        )
 
         quote = await self.get_quote(token_mint, SOL_MINT, raw_amount)
         if not quote:

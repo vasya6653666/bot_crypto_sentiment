@@ -68,7 +68,7 @@ class AnalysisResult:
 
 class SentimentAnalyzer:
     def __init__(self, api_key: str, model: str = "claude-sonnet-4-20250514") -> None:
-        self.client = anthropic.Anthropic(api_key=api_key)
+        self.client = anthropic.AsyncAnthropic(api_key=api_key)
         self.model = model
 
     async def analyze_token(
@@ -81,7 +81,7 @@ class SentimentAnalyzer:
         logger.info("Analyzing token %s (%s)", token_info.symbol, token_info.address[:12])
 
         try:
-            response = self.client.messages.create(
+            response = await self.client.messages.create(
                 model=self.model,
                 max_tokens=max_tokens,
                 system=SYSTEM_PROMPT,
