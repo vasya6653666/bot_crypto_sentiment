@@ -1,29 +1,28 @@
-# Crypto Sentiment Bot Configuration
-# Copy this file to config.yaml and fill in your keys
+# Crypto Sentiment Bot — Configuration Example
+# Скопируй этот файл в config.yaml и заполни ключи
 
-# === TRADING PARAMETERS ===
+# === ТОРГОВЫЕ ПАРАМЕТРЫ ===
 trading:
-  max_position_usd: 5.0          # Max $ per single trade
-  total_budget_usd: 20.0          # Total trading budget
-  take_profit_multiplier: 2.0     # Sell at 2x (100% profit)
-  stop_loss_percent: 30.0         # Sell at -30% loss
-  max_concurrent_positions: 4     # Max open positions at once
-  daily_loss_limit_usd: 10.0      # Stop trading after $10 loss in a day
-  cooldown_seconds: 300            # Wait 5 min between trades
-  slippage_bps: 500                # 5% slippage tolerance for DEX swaps
+  max_position_usd: 5.0              # Максимум $ на одну сделку
+  total_budget_usd: 20.0             # Общий бюджет
+  take_profit_multiplier: 2.5        # Полный TP при +150%
+  stop_loss_percent: 35.0            # SL при -35%
+  max_concurrent_positions: 3        # Не больше 3 открытых позиций
+  daily_loss_limit_usd: 10.0         # Стоп торгов после потери $10/день
+  cooldown_seconds: 180              # 3 минуты между сделками
+  slippage_bps: 800                  # 8% slippage (свежие токены)
 
-# === SOLANA CONFIG ===
-# You can also set these as environment variables:
-#   SOLANA_PRIVATE_KEY, SOLANA_RPC_URL
+# === SOLANA ===
+# Можно задать через env: SOLANA_PRIVATE_KEY, SOLANA_RPC_URL
 solana:
   rpc_url: "https://api.mainnet-beta.solana.com"
-  private_key: ""                  # Base58-encoded private key (or set SOLANA_PRIVATE_KEY env var)
+  private_key: ""                    # Base58 private key — оставь пустым для DRY RUN
   usdc_mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
   sol_mint: "So11111111111111111111111111111111111111112"
 
-# === TELEGRAM CONFIG ===
-# Get your API ID & hash at https://my.telegram.org
-# You can also set TELEGRAM_API_ID and TELEGRAM_API_HASH env vars
+# === TELEGRAM SCRAPER (парсинг каналов через Telethon, опционально) ===
+# Получи api_id и api_hash на https://my.telegram.org
+# Можно задать через env: TELEGRAM_API_ID, TELEGRAM_API_HASH
 telegram:
   api_id: 0
   api_hash: ""
@@ -34,53 +33,57 @@ telegram:
     - "sol_trending"
     - "memecoin_signals"
 
-# === AI ANALYZER (Claude) ===
-# Set ANTHROPIC_API_KEY env var or put it here
+# === AI АНАЛИЗАТОР (Claude) ===
+# Можно задать через env: ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL
 analyzer:
   anthropic_api_key: ""
+  base_url: ""                       # Оставь пустым для прямого Anthropic API
+                                     # Или укажи URL прокси, например http://your-proxy/v1
   model: "claude-sonnet-4-20250514"
-  min_score_to_buy: 0.7            # Minimum AI score to trigger buy (0.0-1.0)
+  min_score_to_buy: 0.72             # Мин AI score для входа
+  min_confidence: 0.65               # AI должен быть уверен
+  max_scam_probability: 0.45         # Отсекаем подозрительные
+  block_extreme_risk: true           # Не входим в EXTREME risk
   max_tokens: 1024
 
-# === DEX SCREENER FILTERS ===
+# === DEX SCREENER ФИЛЬТРЫ (стратегия Fresh Launch Sniper) ===
 dexscreener:
-  min_liquidity_usd: 5000.0       # Skip tokens with < $5k liquidity
-  min_volume_24h_usd: 10000.0     # Skip tokens with < $10k daily volume
-  max_token_age_hours: 48          # Only look at tokens < 48h old
+  min_liquidity_usd: 5000.0          # Минимум для возможности выйти
+  min_volume_24h_usd: 8000.0         # Должна быть активность
+  max_token_age_hours: 0.75          # Только первые 45 минут (свежак!)
   chain: "solana"
+  min_buy_sell_ratio: 1.2            # Больше покупателей чем продавцов
+  min_holders: 30
 
-# === PUMP.FUN CONFIG ===
-# No API key needed — free public API
+# === PUMP.FUN (отключён — Cloudflare блокирует) ===
 pumpfun:
-  enabled: true                    # Set false to disable Pump.fun scanning
-  min_market_cap_usd: 5000.0      # Skip tokens with < $5k market cap
-  max_age_hours: 48                # Only look at tokens < 48h old
-  limit: 50                        # Max tokens to fetch per request
+  enabled: false
+  min_market_cap_usd: 5000.0
+  max_age_hours: 0.75
+  limit: 50
 
-# === REDDIT CONFIG ===
-# Works without API key (public JSON), but rate-limited.
-# For better access: https://www.reddit.com/prefs/apps -> Create App -> Script
-# Set REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET env vars
+# === REDDIT (опционально) ===
+# Можно задать через env: REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET
 reddit:
-  enabled: true                    # Set false to disable Reddit scanning
-  client_id: ""                    # Reddit app client ID (or REDDIT_CLIENT_ID env var)
-  client_secret: ""                # Reddit app secret (or REDDIT_CLIENT_SECRET env var)
+  enabled: false
+  client_id: ""
+  client_secret: ""
   subreddits:
     - "CryptoMoonShots"
     - "solana"
     - "memecoin"
     - "SolanaMemeCoins"
-  limit_per_subreddit: 25          # Posts to fetch per subreddit
+  limit_per_subreddit: 25
 
-# === TELEGRAM NOTIFICATIONS ===
-# Bot sends signals to your Telegram chat
-# Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID env vars, or put them here
+# === ОБЩИЕ НАСТРОЙКИ ===
+scan_interval_seconds: 30            # Каждые 30 сек (свежие токены требуют скорости)
+log_level: "INFO"                    # DEBUG, INFO, WARNING, ERROR
+db_path: "data/trades.json"          # JSON-хранилище сделок
+
+# === TELEGRAM-БОТ ДЛЯ УВЕДОМЛЕНИЙ ===
+# Можно задать через env: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ADMIN_CHAT_ID
 notifier:
-  bot_token: ""                    # Telegram Bot API token (from @BotFather)
-  chat_id: ""                      # Your chat ID (send /start to your bot, it auto-detects)
-  enabled: true                    # Set false to disable notifications
-
-# === GENERAL ===
-scan_interval_seconds: 60          # How often to scan for new tokens
-log_level: "INFO"                  # DEBUG, INFO, WARNING, ERROR
-db_path: "data/trades.json"        # Where to store trade history
+  enabled: true
+  bot_token: ""                      # Токен Telegram-бота (от @BotFather)
+  chat_id: ""                        # Дефолтный chat_id (опц.)
+  admin_chat_id: ""                  # ID админа для уведомлений об ошибках

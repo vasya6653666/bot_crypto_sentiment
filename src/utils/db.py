@@ -21,6 +21,10 @@ class Trade:
     pnl_usd: float = 0.0
     sentiment_score: float = 0.0
     analysis_summary: str = ""
+    # Поля для trailing stop и частичного TP
+    highest_price_usd: float = 0.0          # Максимальная цена с момента входа
+    partial_taken: bool = False              # Снят ли частичный TP (50% при x2)
+    amount_remaining: float = 0.0            # Сколько токенов осталось после частичного TP
 
 
 @dataclass

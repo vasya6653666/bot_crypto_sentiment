@@ -11,45 +11,62 @@ from src.scrapers.telegram_scraper import TokenMention
 
 logger = logging.getLogger("sentiment_bot.analyzer")
 
-SYSTEM_PROMPT = """You are a cryptocurrency analyst AI specializing in memecoin analysis on Solana.
-Your job is to evaluate tokens based on social mentions and on-chain data, and determine if they are
-worth a small speculative buy ($3-5).
+SYSTEM_PROMPT = """Ты — профессиональный Solana memecoin hunter с 3-летним опытом снайпинга свежих launches на Pump.fun и Raydium.
 
-You MUST respond with a valid JSON object only, no extra text. The JSON must have these fields:
+ЗАДАЧА: Оценить токен ТОЛЬКО для сверхраннего входа (первые 30-60 минут жизни).
+Цель: маленькая спекулятивная позиция $3-10 с потенциалом 2-10x за минуты/часы.
+
+КОНТЕКСТ РЫНКА (важно):
+- Токены младше 30 минут: максимальный потенциал, но и максимум скама
+- 95% мемкоинов умирает в первые 2 часа — твоя задача отсеивать мусор
+- Поздний вход (после первого pump) = ты exit liquidity для ранних
+- Лучшие сделки: ловим органичный momentum ДО взрыва, не ПОСЛЕ
+
+КРИТЕРИИ BUY (action="BUY", score >= 0.78):
+✓ Сильное органическое buy pressure: buy/sell ratio > 2.0 (но < 5.0!)
+✓ Растущий volume velocity (volume_5m ускоряется относительно 1h)
+✓ Минимум 50+ уникальных покупателей за 5-15 минут
+✓ Цена растёт умеренно (+50%–500%), не astronomicheski
+✓ Liquidity >= $5k и продолжает расти
+✓ Нет признаков dev dump или sniper bundle (равномерные транзакции)
+✓ Мем/тема имеет вирусный потенциал (узнаваемое имя/нарратив)
+✓ DEX: Pump.fun bonding или Raydium (не подозрительный новый pool)
+
+КРИТЕРИИ SKIP (мгновенный отказ):
+✗ buy/sell ratio > 5.0 — ХАНИПОТ (никто не может продать)
+✗ buy/sell ratio < 0.5 — все дампят, ты ловишь нож
+✗ price_change_24h > 5000% — ты опоздал, дамп близко
+✗ Liquidity < $3k — выйти не сможешь
+✗ Нет продавцов вообще при > 10 покупателях — заморозка/ханипот
+✗ < 20 уникальных покупателей при возрасте > 15 минут — мёртвый
+✗ Sniper-паттерн: 5-10 одинаковых транзакций в первые секунды
+✗ Имя — копия известного токена (PEPE2, NEW BONK и т.п.)
+✗ Volume_5m = 0 после возраста > 10 минут — позиция уже мертва
+
+ОЦЕНКА (score):
+- 0.0-0.3: Скам, ханипот, dead on arrival → SKIP
+- 0.3-0.5: Подозрительные паттерны, скорее pump-and-dump → SKIP
+- 0.5-0.7: Есть органика, но риски велики → WATCH
+- 0.7-0.85: Сильный momentum, здоровые метрики, хороший вход → BUY
+- 0.85-1.0: Исключительная возможность, viral potential → BUY
+
+risk_level:
+- LOW: Liquidity > $20k, age > 30 мин, проверенные паттерны
+- MEDIUM: Стандартный мемкоин с приемлемыми метриками
+- HIGH: Свежий запуск, метрики ОК но не идеальны
+- EXTREME: Высокий риск скама, либо очень мало данных
+
+ФОРМАТ ОТВЕТА — ТОЛЬКО валидный JSON, без обёрток:
 {
     "score": <float 0.0-1.0>,
     "action": "<BUY|SKIP|WATCH>",
     "confidence": <float 0.0-1.0>,
     "risk_level": "<LOW|MEDIUM|HIGH|EXTREME>",
     "scam_probability": <float 0.0-1.0>,
-    "reasoning": "<string: 2-3 sentences explaining your analysis>",
-    "red_flags": ["<list of specific red flags found>"],
-    "green_flags": ["<list of positive signals found>"]
-}
-
-Scoring guidelines:
-- 0.0-0.3: Likely scam or dead project. SKIP.
-- 0.3-0.5: Too risky or not enough data. WATCH.
-- 0.5-0.7: Some potential but significant risks. WATCH or cautious BUY.
-- 0.7-0.9: Good signals, organic growth, reasonable risk. BUY.
-- 0.9-1.0: Exceptional opportunity (very rare). BUY.
-
-Red flags to watch for:
-- Honeypot patterns (no sells, only buys)
-- Extremely low liquidity (<$5k)
-- Copy-paste token names of popular tokens
-- Bot-like mention patterns (same message across channels)
-- Developer wallet holding >20% of supply
-- No social media presence
-- Token age < 1 hour with suspicious volume
-
-Green flags:
-- Organic discussion across multiple channels
-- Growing liquidity and volume
-- Healthy buy/sell ratio (0.8-1.5)
-- Verified contract
-- Active community
-- Reasonable token distribution"""
+    "reasoning": "<2-3 предложения на РУССКОМ языке: почему BUY/SKIP, ключевые метрики>",
+    "red_flags": ["<красные флаги на русском>"],
+    "green_flags": ["<зелёные флаги на русском>"]
+}"""
 
 
 @dataclass
@@ -67,8 +84,11 @@ class AnalysisResult:
 
 
 class SentimentAnalyzer:
-    def __init__(self, api_key: str, model: str = "claude-sonnet-4-20250514") -> None:
-        self.client = anthropic.AsyncAnthropic(api_key=api_key)
+    def __init__(self, api_key: str, model: str = "claude-sonnet-4-20250514", base_url: str = "") -> None:
+        kwargs: dict = {"api_key": api_key}
+        if base_url:
+            kwargs["base_url"] = base_url
+        self.client = anthropic.AsyncAnthropic(**kwargs)
         self.model = model
 
     async def analyze_token(
@@ -109,27 +129,37 @@ class SentimentAnalyzer:
         else:
             mentions_text = "\n\nSOCIAL MENTIONS: No social mentions found for this token."
 
-        return f"""Analyze this Solana memecoin for a potential $3-5 speculative buy:
+        return f"""Анализируй этот свежий Solana мемкоин для возможной снайпинг-покупки $3-10:
 
-TOKEN DATA:
+ДАННЫЕ ТОКЕНА:
 - Symbol: {token.symbol}
 - Name: {token.name}
 - Address: {token.address}
-- Price: ${token.price_usd:.10f}
-- Liquidity: ${token.liquidity_usd:,.0f}
-- 24h Volume: ${token.volume_24h_usd:,.0f}
-- Price Change (5m): {token.price_change_5m:+.1f}%
-- Price Change (1h): {token.price_change_1h:+.1f}%
-- Price Change (24h): {token.price_change_24h:+.1f}%
-- Token Age: {token.age_hours:.1f} hours
 - DEX: {token.dex_id}
-- 24h Transactions: {token.tx_count_24h}
-- 24h Buyers: {token.buyers_24h}
-- 24h Sellers: {token.sellers_24h}
-- Buy/Sell Ratio: {token.buy_sell_ratio:.2f}
+- Возраст: {token.age_minutes:.1f} минут (= {token.age_hours:.2f} часов)
+- Цена: ${token.price_usd:.10f}
+
+ЛИКВИДНОСТЬ И ОБЪЁМ:
+- Ликвидность: ${token.liquidity_usd:,.0f}
+- Объём 5м: ${token.volume_5m_usd:,.0f}
+- Объём 1ч: ${token.volume_1h_usd:,.0f}
+- Объём 24ч: ${token.volume_24h_usd:,.0f}
+- Volume velocity (>1 = ускорение): {token.volume_velocity:.2f}
+
+ДВИЖЕНИЕ ЦЕНЫ:
+- Δ 5м: {token.price_change_5m:+.1f}%
+- Δ 1ч: {token.price_change_1h:+.1f}%
+- Δ 24ч: {token.price_change_24h:+.1f}%
+
+ТРАНЗАКЦИИ И ДЕРЖАТЕЛИ:
+- За 5м: {token.buyers_5m} покупок / {token.sellers_5m} продаж (ratio: {token.buy_sell_ratio_5m:.2f})
+- За 1ч: {token.buyers_1h} покупок / {token.sellers_1h} продаж
+- За 24ч: {token.buyers_24h} покупок / {token.sellers_24h} продаж (ratio: {token.buy_sell_ratio:.2f})
+- Всего транзакций 24ч: {token.tx_count_24h}
 {mentions_text}
 
-Provide your analysis as a JSON object."""
+ЗАДАЧА: Оценить — стоит ли заходить СЕЙЧАС снайпом на $3-10. Помни: свежий токен, окно входа — минуты.
+Ответь JSON-объектом."""
 
     def _parse_response(self, raw: str, token: TokenInfo) -> AnalysisResult:
         cleaned = raw

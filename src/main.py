@@ -32,11 +32,13 @@ class SentimentBot:
             min_liquidity=config.dexscreener.min_liquidity_usd,
             min_volume=config.dexscreener.min_volume_24h_usd,
             max_age_hours=config.dexscreener.max_token_age_hours,
+            min_buy_sell_ratio=config.dexscreener.min_buy_sell_ratio,
         )
 
         self.analyzer = SentimentAnalyzer(
             api_key=config.analyzer.anthropic_api_key,
             model=config.analyzer.model,
+            base_url=config.analyzer.base_url,
         )
 
         self.pumpfun: PumpfunScraper | None = None
@@ -79,6 +81,7 @@ class SentimentBot:
             self.notifier = TelegramNotifier(
                 bot_token=config.notifier.bot_token,
                 chat_id=config.notifier.chat_id,
+                admin_chat_id=config.notifier.admin_chat_id,
             )
 
         self._analyzed_tokens: set[str] = set()
@@ -142,6 +145,8 @@ class SentimentBot:
                 await self._run_cycle()
             except Exception as exc:
                 logger.error("Cycle error: %s", exc, exc_info=True)
+                if self.notifier:
+                    await self.notifier.notify_admin_error(f"Ошибка цикла: {exc}")
             await asyncio.sleep(self.config.scan_interval_seconds)
 
     async def stop(self) -> None:
@@ -193,18 +198,43 @@ class SentimentBot:
             )
             self._analyzed_tokens.add(token.address)
 
-            if analysis.action == "BUY" and analysis.score >= self.config.analyzer.min_score_to_buy:
+            # Комплексная проверка перед входом — не один score, а ансамбль метрик
+            cfg_a = self.config.analyzer
+            should_buy = (
+                analysis.action == "BUY"
+                and analysis.score >= cfg_a.min_score_to_buy
+                and analysis.confidence >= cfg_a.min_confidence
+                and analysis.scam_probability <= cfg_a.max_scam_probability
+                and not (cfg_a.block_extreme_risk and analysis.risk_level == "EXTREME")
+            )
+
+            if should_buy:
                 bought = await self._execute_buy(token, analysis)
                 if bought or not self.trader:
-                    await self._notify_buy_signal(token, analysis)
+                    await self._notify_buy_signal(token, analysis, weak=False)
             else:
+                # Объясняем причину пропуска
+                reasons = []
+                if analysis.action != "BUY":
+                    reasons.append(f"action={analysis.action}")
+                if analysis.score < cfg_a.min_score_to_buy:
+                    reasons.append(f"score {analysis.score:.2f}<{cfg_a.min_score_to_buy}")
+                if analysis.confidence < cfg_a.min_confidence:
+                    reasons.append(f"conf {analysis.confidence:.2f}<{cfg_a.min_confidence}")
+                if analysis.scam_probability > cfg_a.max_scam_probability:
+                    reasons.append(f"scam {analysis.scam_probability:.2f}>{cfg_a.max_scam_probability}")
+                if cfg_a.block_extreme_risk and analysis.risk_level == "EXTREME":
+                    reasons.append("EXTREME risk")
                 logger.info(
-                    "SKIP %s: score=%.2f action=%s reason=%s",
+                    "SKIP %s: %s | %s",
                     token.symbol,
-                    analysis.score,
-                    analysis.action,
+                    " ".join(reasons) if reasons else "ok",
                     analysis.reasoning[:80],
                 )
+
+                # Если AI всё-таки сказал BUY, но мы отфильтровали — шлём слабый сигнал
+                if analysis.action == "BUY":
+                    await self._notify_buy_signal(token, analysis, weak=True)
 
     async def _discover_tokens(self) -> list[TokenInfo]:
         all_tokens: list[TokenInfo] = []
@@ -330,9 +360,47 @@ class SentimentBot:
                 if current_price <= 0:
                     continue
 
+                # Обновляем максимум для trailing stop
+                if current_price > trade.highest_price_usd:
+                    trade.highest_price_usd = current_price
+
                 pnl_pct = ((current_price - trade.entry_price_usd) / trade.entry_price_usd) * 100
+                drawdown_from_peak = 0.0
+                if trade.highest_price_usd > 0:
+                    drawdown_from_peak = (
+                        (trade.highest_price_usd - current_price) / trade.highest_price_usd
+                    ) * 100
 
                 tp_target = trade.entry_price_usd * self.config.trading.take_profit_multiplier
+
+                # Частичный TP: при x2 снимаем 50% позиции и перевод в безубыток
+                if (
+                    not trade.partial_taken
+                    and current_price >= trade.entry_price_usd * 2.0
+                ):
+                    logger.info(
+                        "PARTIAL TP: %s достиг x2 ($%.10f), снимаем 50%%",
+                        trade.token_symbol,
+                        current_price,
+                    )
+                    half_amount = trade.amount_tokens / 2
+                    if self.trader:
+                        result = await self.trader.sell_token(trade.token_address, half_amount)
+                        if result.success:
+                            trade.partial_taken = True
+                            trade.amount_remaining = trade.amount_tokens - half_amount
+                            self.portfolio.save(self.config.db_path)
+                            if self.notifier:
+                                msg = (
+                                    f"＋ <b>ЧАСТИЧНЫЙ TP │ ${trade.token_symbol}</b>\n"
+                                    f"━━━━━━━━━━━━━━━━━━━━\n\n"
+                                    f"▸ Снято 50%% позиции при +100%%\n"
+                                    f"▸ Цена: <code>${current_price:.10f}</code>\n"
+                                    f"▸ Остаток в позиции работает дальше с trailing stop\n"
+                                )
+                                await self.notifier.send_message(msg)
+
+                # Финальный TP при достижении мультипликатора
                 if current_price >= tp_target:
                     logger.info(
                         "TAKE PROFIT: %s at $%.10f (entry: $%.10f, +%.1f%%)",
@@ -343,6 +411,21 @@ class SentimentBot:
                     )
                     await self._execute_sell(trade, current_price, "closed_tp")
 
+                # Trailing stop: после x1.5 — продаём при откате 25% от пика
+                elif (
+                    current_price > trade.entry_price_usd * 1.5
+                    and drawdown_from_peak >= 25.0
+                ):
+                    logger.info(
+                        "TRAILING STOP: %s at $%.10f (peak: $%.10f, drawdown: %.1f%%)",
+                        trade.token_symbol,
+                        current_price,
+                        trade.highest_price_usd,
+                        drawdown_from_peak,
+                    )
+                    await self._execute_sell(trade, current_price, "closed_tp")
+
+                # Обычный stop-loss
                 elif pnl_pct <= -self.config.trading.stop_loss_percent:
                     logger.info(
                         "STOP LOSS: %s at $%.10f (entry: $%.10f, %.1f%%)",
@@ -356,10 +439,12 @@ class SentimentBot:
 
                 else:
                     logger.info(
-                        "HOLD: %s price=$%.10f pnl=%.1f%%",
+                        "HOLD: %s price=$%.10f pnl=%+.1f%% peak=$%.10f drawdown=%.1f%%",
                         trade.token_symbol,
                         current_price,
                         pnl_pct,
+                        trade.highest_price_usd,
+                        drawdown_from_peak,
                     )
             except Exception as exc:
                 logger.warning("Error checking position %s: %s", trade.token_symbol, exc)
@@ -386,10 +471,16 @@ class SentimentBot:
             sol_price = await self.trader.get_sol_price_usd()
             if sol_price <= 0:
                 logger.error("Cannot get SOL price, aborting buy")
+                if self.notifier:
+                    await self.notifier.notify_admin_error("Не удалось получить цену SOL")
                 return False
             result = await self.trader.buy_token(token.address, amount_usd, sol_price)
             if not result.success:
                 logger.error("Buy failed: %s", result.error)
+                if self.notifier:
+                    await self.notifier.notify_admin_error(
+                        f"Покупка {token.symbol} не удалась: {result.error}"
+                    )
                 return False
             tx_sig = result.tx_signature
 
@@ -403,6 +494,7 @@ class SentimentBot:
             timestamp=datetime.now(timezone.utc).isoformat(),
             sentiment_score=analysis.score,
             analysis_summary=analysis.reasoning[:200],
+            highest_price_usd=token.price_usd,
         )
         self.portfolio.add_trade(trade)
         self.portfolio.save(self.config.db_path)
@@ -418,7 +510,7 @@ class SentimentBot:
         return True
 
     async def _notify_buy_signal(
-        self, token: TokenInfo, analysis: AnalysisResult
+        self, token: TokenInfo, analysis: AnalysisResult, weak: bool = False
     ) -> None:
         if not self.notifier:
             return
@@ -436,6 +528,7 @@ class SentimentBot:
             liquidity_usd=token.liquidity_usd,
             volume_24h_usd=token.volume_24h_usd,
             price_change_1h=token.price_change_1h,
+            weak=weak,
         )
         await self.notifier.send_message(msg)
 
@@ -447,6 +540,10 @@ class SentimentBot:
             result = await self.trader.sell_token(trade.token_address, trade.amount_tokens)
             if not result.success:
                 logger.error("Sell failed for %s: %s", trade.token_symbol, result.error)
+                if self.notifier:
+                    await self.notifier.notify_admin_error(
+                        f"Продажа {trade.token_symbol} не удалась: {result.error}"
+                    )
                 return
             tx_sig = result.tx_signature
 

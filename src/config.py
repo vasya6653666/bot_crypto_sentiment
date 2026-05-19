@@ -44,8 +44,12 @@ class TelegramConfig:
 @dataclass
 class AnalyzerConfig:
     anthropic_api_key: str = ""
+    base_url: str = ""
     model: str = "claude-sonnet-4-20250514"
-    min_score_to_buy: float = 0.7
+    min_score_to_buy: float = 0.72
+    min_confidence: float = 0.65
+    max_scam_probability: float = 0.45
+    block_extreme_risk: bool = True
     max_tokens: int = 1024
 
 
@@ -53,15 +57,17 @@ class AnalyzerConfig:
 class DexScreenerConfig:
     min_liquidity_usd: float = 5000.0
     min_volume_24h_usd: float = 10000.0
-    max_token_age_hours: int = 48
+    max_token_age_hours: float = 0.75
     chain: str = "solana"
+    min_buy_sell_ratio: float = 2.0
+    min_holders: int = 50
 
 
 @dataclass
 class PumpfunConfig:
     enabled: bool = True
-    min_market_cap_usd: float = 5000.0
-    max_age_hours: int = 48
+    min_market_cap_usd: float = 3000.0
+    max_age_hours: float = 0.75
     limit: int = 50
 
 
@@ -83,6 +89,7 @@ class RedditConfig:
 class NotifierConfig:
     bot_token: str = ""
     chat_id: str = ""
+    admin_chat_id: str = ""
     enabled: bool = True
 
 
@@ -114,6 +121,9 @@ class BotConfig:
         cfg.analyzer.anthropic_api_key = os.getenv(
             "ANTHROPIC_API_KEY", cfg.analyzer.anthropic_api_key
         )
+        cfg.analyzer.base_url = os.getenv(
+            "ANTHROPIC_BASE_URL", cfg.analyzer.base_url
+        )
         telegram_api_id = os.getenv("TELEGRAM_API_ID", "")
         if telegram_api_id:
             cfg.telegram.api_id = int(telegram_api_id)
@@ -127,6 +137,9 @@ class BotConfig:
         )
         cfg.notifier.chat_id = os.getenv(
             "TELEGRAM_CHAT_ID", cfg.notifier.chat_id
+        )
+        cfg.notifier.admin_chat_id = os.getenv(
+            "TELEGRAM_ADMIN_CHAT_ID", cfg.notifier.admin_chat_id
         )
         return cfg
 
