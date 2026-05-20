@@ -1,6 +1,6 @@
 [Unit]
 Description=Crypto Sentiment Bot — AI-торговля мемкоинами на Solana
-After=network-online.target
+After=network-online.target postgresql.service redis-server.service
 Wants=network-online.target
 
 [Service]
@@ -13,15 +13,15 @@ RestartSec=10
 StandardOutput=journal
 StandardError=journal
 
-# Переменные окружения (раскомментируй и заполни нужные)
+# БД и Redis (бот переиспользует .env backend'а — там уже всё есть)
+EnvironmentFile=/home/crypto_bot/backend/.env
+
+# Доп. переменные окружения можно раскомментировать здесь:
 # Environment=ANTHROPIC_API_KEY=sk-ant-...
 # Environment=SOLANA_PRIVATE_KEY=...
 # Environment=SOLANA_RPC_URL=https://mainnet.helius-rpc.com/?api-key=...
 # Environment=TELEGRAM_API_ID=12345678
 # Environment=TELEGRAM_API_HASH=abcdef...
-
-# Или загружай из файла:
-# EnvironmentFile=/home/crypto_bot/.env
 
 [Install]
 WantedBy=multi-user.target

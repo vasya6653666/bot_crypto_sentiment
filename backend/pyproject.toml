@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crypto-bot-api"
+version = "0.1.0"
+description = "Web API + admin panel for Crypto Sentiment Bot"
+requires-python = ">=3.12"
+authors = [{ name = "Crypto Sniper Team" }]
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.34",
+    "sqlalchemy>=2.0.36",
+    "asyncpg>=0.30",
+    "alembic>=1.14",
+    "pydantic>=2.10",
+    "pydantic-settings>=2.7",
+    "redis>=5.2",
+    "argon2-cffi>=23.1",
+    "pyjwt>=2.10",
+    "cryptography>=44.0",
+    "pyotp>=2.9",
+    "python-multipart>=0.0.20",
+    "httpx>=0.28",
+    "structlog>=25.1",
+    "apscheduler>=3.11",
+    "email-validator>=2.2",
+    "anyio>=4.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "ruff>=0.8"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]

@@ -1,0 +1,28 @@
+[Unit]
+Description=Crypto Bot Web API (FastAPI)
+After=network.target postgresql.service redis-server.service
+Wants=postgresql.service redis-server.service
+Documentation=https://github.com/vasya6653666/bot_crypto_sentiment
+
+[Service]
+Type=simple
+User=crypto-api
+Group=crypto-api
+WorkingDirectory=/home/crypto_bot/backend
+EnvironmentFile=/home/crypto_bot/backend/.env
+# Один воркер достаточно: API использует общий пул соединений с Postgres,
+# несколько воркеров через мультипроцессинг создают N×pool — лишнее давление.
+ExecStart=/home/crypto_bot/backend/venv/bin/uvicorn app.main_asgi:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Безопасность процесса. ProtectSystem=full разрешает sudo+journalctl,
+# strict ломал чтение /var/log/journal через subprocess.
+NoNewPrivileges=no
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

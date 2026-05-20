@@ -16,3 +16,6 @@ data/
 *.session-journal
 .mypy_cache/
 .ruff_cache/
+node_modules/
+frontend/dist/
+history_chat_crypto_bot/

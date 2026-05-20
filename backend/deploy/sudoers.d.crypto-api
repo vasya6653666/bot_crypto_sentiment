@@ -1,0 +1,8 @@
+# Доступ crypto-api только к управлению ботом и чтению его логов.
+# Установка: cp /home/crypto_bot/backend/deploy/sudoers.d.crypto-api /etc/sudoers.d/crypto-api && chmod 0440 /etc/sudoers.d/crypto-api
+crypto-api ALL=(root) NOPASSWD: /bin/systemctl start crypto-bot
+crypto-api ALL=(root) NOPASSWD: /bin/systemctl stop crypto-bot
+crypto-api ALL=(root) NOPASSWD: /bin/systemctl restart crypto-bot
+crypto-api ALL=(root) NOPASSWD: /bin/systemctl is-active crypto-bot
+crypto-api ALL=(root) NOPASSWD: /bin/systemctl status crypto-bot
+crypto-api ALL=(root) NOPASSWD: /bin/journalctl -u crypto-bot *

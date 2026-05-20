@@ -1,0 +1,22 @@
+[Unit]
+Description=Crypto Bot Frontend (Vite dev server)
+After=network.target
+Documentation=https://github.com/vasya6653666/bot_crypto_sentiment
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/crypto_bot/frontend
+Environment=NODE_ENV=development
+Environment=HOST=0.0.0.0
+Environment=PORT=47821
+# Vite слушает на порту 47821, доступен извне.
+# Через --strictPort падаем сразу, если порт занят, чтобы не молча уехать на другой.
+ExecStart=/usr/bin/pnpm exec vite --host 0.0.0.0 --port 47821 --strictPort
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -100,6 +100,8 @@ class SentimentAnalyzer:
         user_prompt = self._build_prompt(token_info, mentions)
         logger.info("Analyzing token %s (%s)", token_info.symbol, token_info.address[:12])
 
+        import time as _time
+        ai_start = _time.perf_counter()
         try:
             response = await self.client.messages.create(
                 model=self.model,
@@ -107,14 +109,46 @@ class SentimentAnalyzer:
                 system=SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": user_prompt}],
             )
+            ai_latency_ms = int((_time.perf_counter() - ai_start) * 1000)
+            self._record_ai_ping(ok=True, latency_ms=ai_latency_ms, error=None)
             raw_text = response.content[0].text.strip()
             return self._parse_response(raw_text, token_info)
         except anthropic.APIError as exc:
+            ai_latency_ms = int((_time.perf_counter() - ai_start) * 1000)
+            self._record_ai_ping(ok=False, latency_ms=ai_latency_ms, error=str(exc)[:200])
             logger.error("Anthropic API error: %s", exc)
             return self._fallback_result(token_info, str(exc))
         except (json.JSONDecodeError, KeyError, IndexError) as exc:
             logger.error("Failed to parse Claude response: %s", exc)
             return self._fallback_result(token_info, f"Parse error: {exc}")
+
+    @staticmethod
+    def _record_ai_ping(*, ok: bool, latency_ms: int, error: str | None) -> None:
+        """Фоновая запись ping'а AI-прокси в БД (через bot_data_access)."""
+        import asyncio as _asyncio
+        try:
+            from src.utils.bot_data_access import get_bot_data_access
+            from app.shared.shared_enums import SourceName
+
+            async def _save() -> None:
+                try:
+                    await get_bot_data_access().sources.record_ping(
+                        source=SourceName.AI_PROXY,
+                        is_ok=ok,
+                        latency_ms=latency_ms,
+                        status_code=None,
+                        error_message=error,
+                    )
+                except Exception as exc:  # pragma: no cover
+                    logger.debug("AI ping save failed: %s", exc)
+
+            try:
+                loop = _asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(_save())
+        except Exception:  # pragma: no cover
+            pass
 
     def _build_prompt(self, token: TokenInfo, mentions: list[TokenMention]) -> str:
         mentions_text = ""

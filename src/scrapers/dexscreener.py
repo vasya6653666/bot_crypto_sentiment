@@ -1,12 +1,93 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import httpx
 
 logger = logging.getLogger("sentiment_bot.dexscreener")
+
+
+def _record_dexscreener_ping(
+    *,
+    is_ok: bool,
+    latency_ms: int,
+    status_code: int | None,
+    error_message: str | None,
+) -> None:
+    """
+    Пишет ping в БД через bot_data_access. Не блокирует основной цикл:
+    собственный fire-and-forget. Импорт лениво, чтобы избежать циклов.
+    """
+    try:
+        from src.utils.bot_data_access import get_bot_data_access
+        from app.shared.shared_enums import SourceName
+
+        async def _save() -> None:
+            try:
+                await get_bot_data_access().sources.record_ping(
+                    source=SourceName.DEXSCREENER,
+                    is_ok=is_ok,
+                    latency_ms=latency_ms,
+                    status_code=status_code,
+                    error_message=error_message,
+                )
+            except Exception as exc:  # pragma: no cover
+                logger.debug("record_ping failed: %s", exc)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(_save())
+    except Exception:  # pragma: no cover
+        # пинги не должны валить торговлю
+        pass
+
+
+class _PingingClient:
+    """
+    Прокси-обёртка над httpx.AsyncClient, которая на каждый запрос
+    дополнительно фиксирует ping в БД (фон, не блокирует).
+    """
+
+    def __init__(self, client: httpx.AsyncClient) -> None:
+        self._inner = client
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    async def get(self, *args, **kwargs):
+        return await self._timed("GET", lambda: self._inner.get(*args, **kwargs))
+
+    async def post(self, *args, **kwargs):
+        return await self._timed("POST", lambda: self._inner.post(*args, **kwargs))
+
+    async def _timed(self, _method: str, factory):
+        start = time.perf_counter()
+        try:
+            resp = await factory()
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            ok = 200 <= resp.status_code < 400
+            _record_dexscreener_ping(
+                is_ok=ok,
+                latency_ms=latency_ms,
+                status_code=resp.status_code,
+                error_message=None if ok else f"http {resp.status_code}",
+            )
+            return resp
+        except httpx.HTTPError as exc:
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_dexscreener_ping(
+                is_ok=False,
+                latency_ms=latency_ms,
+                status_code=None,
+                error_message=str(exc)[:200],
+            )
+            raise
 
 BASE_URL = "https://api.dexscreener.com"
 
@@ -84,10 +165,12 @@ class DexScreenerScraper:
         self.min_volume = min_volume
         self.max_age_hours = max_age_hours
         self.min_buy_sell_ratio = min_buy_sell_ratio
-        self._client = httpx.AsyncClient(
-            base_url=BASE_URL,
-            timeout=30.0,
-            headers={"User-Agent": "CryptoSentimentBot/0.1"},
+        self._client = _PingingClient(
+            httpx.AsyncClient(
+                base_url=BASE_URL,
+                timeout=30.0,
+                headers={"User-Agent": "CryptoSentimentBot/0.1"},
+            )
         )
 
     async def close(self) -> None:

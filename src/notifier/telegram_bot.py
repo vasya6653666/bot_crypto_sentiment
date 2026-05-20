@@ -1,4 +1,12 @@
-"""Telegram-нотификатор для рассылки сигналов всем подписчикам бота."""
+"""
+Telegram-нотификатор: рассылка сигналов всем подписчикам.
+
+Источник правды — таблица `subscribers_telegram` в Postgres.
+`last_update_id` для long-polling — в Redis.
+
+Старый `data/subscribers.json` остался как backup, при первом запуске
+бот автоматически перенесёт оттуда подписчиков (метод `migrate_legacy_subscribers`).
+"""
 
 from __future__ import annotations
 
@@ -9,98 +17,92 @@ from pathlib import Path
 
 import httpx
 
+from src.utils.bot_data_access import get_bot_data_access
+
 logger = logging.getLogger("sentiment_bot.notifier")
 
 TG_API = "https://api.telegram.org"
-
-# Файл для хранения всех подписчиков
-SUBSCRIBERS_FILE = Path("data/subscribers.json")
+LEGACY_SUBSCRIBERS_FILE = Path("data/subscribers.json")
 
 
 class TelegramNotifier:
-    """Отправляет сигналы всем пользователям, которые написали /start боту."""
-
     def __init__(
-        self, bot_token: str, chat_id: str = "", admin_chat_id: str = ""
+        self,
+        bot_token: str,
+        chat_id: str = "",
+        admin_chat_id: str = "",
     ) -> None:
         self.bot_token = bot_token
-        self.chat_id = chat_id
-        self.admin_chat_id = admin_chat_id
+        self.fallback_chat_id = chat_id
+        self.fallback_admin_chat_id = admin_chat_id
         self._http = httpx.AsyncClient(timeout=15.0)
         self._base = f"{TG_API}/bot{bot_token}"
-        self._subscribers: set[str] = set()
-        self._last_update_id: int = 0
-        self._load_subscribers()
-
-    def _load_subscribers(self) -> None:
-        """Загружаем список подписчиков из файла."""
-        if SUBSCRIBERS_FILE.exists():
-            try:
-                data = json.loads(SUBSCRIBERS_FILE.read_text())
-                self._subscribers = set(data.get("subscribers", []))
-                self._last_update_id = data.get("last_update_id", 0)
-            except (json.JSONDecodeError, KeyError):
-                self._subscribers = set()
-
-        # Если указан chat_id в конфиге — добавляем его тоже
-        if self.chat_id:
-            self._subscribers.add(self.chat_id)
-
-    def _save_subscribers(self) -> None:
-        """Сохраняем список подписчиков в файл."""
-        SUBSCRIBERS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        data = {
-            "subscribers": list(self._subscribers),
-            "last_update_id": self._last_update_id,
-        }
-        SUBSCRIBERS_FILE.write_text(json.dumps(data, indent=2))
+        self._data = get_bot_data_access()
 
     async def close(self) -> None:
         await self._http.aclose()
 
-    async def notify_admin_error(self, error_text: str) -> None:
-        """Отправляет сообщение об ошибке лично админу."""
-        if not self.admin_chat_id:
-            logger.debug("admin_chat_id не задан — ошибка не отправлена")
+    # ───────────── Подписчики ─────────────
+
+    async def migrate_legacy_subscribers(self) -> None:
+        """Переносит подписчиков из data/subscribers.json в БД (один раз)."""
+        if not LEGACY_SUBSCRIBERS_FILE.exists():
             return
-        safe_error = html.escape(error_text[:500])
-        msg = (
-            f"⛔ <b>ОШИБКА БОТА</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"\n"
-            f"<code>{safe_error}</code>"
-        )
-        await self._send_to_chat(self.admin_chat_id, msg)
+        try:
+            data = json.loads(LEGACY_SUBSCRIBERS_FILE.read_text())
+        except (json.JSONDecodeError, OSError):
+            return
+        for raw in data.get("subscribers", []):
+            try:
+                cid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            await self._data.subscribers.add(cid)
+        # last_update_id переносим в Redis
+        try:
+            last_id = int(data.get("last_update_id", 0))
+            if last_id:
+                await self._data.subscribers.set_last_update_id(last_id)
+        except (TypeError, ValueError):
+            pass
+        logger.info("Legacy subscribers migrated from JSON")
 
     async def poll_new_subscribers(self) -> None:
-        """Проверяем новые /start сообщения и добавляем подписчиков."""
+        """Long-polling: ловим новые /start и /stop, обновляем БД."""
         try:
             params: dict = {"timeout": 0}
-            if self._last_update_id:
-                params["offset"] = self._last_update_id + 1
+            last_id = await self._data.subscribers.get_last_update_id()
+            if last_id:
+                params["offset"] = last_id + 1
 
             resp = await self._http.get(f"{self._base}/getUpdates", params=params)
             resp.raise_for_status()
             data = resp.json()
             results = data.get("result", [])
 
+            max_id = last_id
             for update in results:
                 update_id = update.get("update_id", 0)
-                if update_id > self._last_update_id:
-                    self._last_update_id = update_id
+                if update_id > max_id:
+                    max_id = update_id
 
                 msg = update.get("message", {})
-                text = msg.get("text", "")
+                text = (msg.get("text") or "").strip()
                 chat = msg.get("chat", {})
-                cid = str(chat.get("id", ""))
+                cid = chat.get("id")
+                if not cid:
+                    continue
 
-                if cid and text.strip().startswith("/start"):
-                    if cid not in self._subscribers:
-                        self._subscribers.add(cid)
+                if text.startswith("/start"):
+                    created = await self._data.subscribers.add(
+                        int(cid),
+                        username=chat.get("username"),
+                        first_name=chat.get("first_name"),
+                    )
+                    if created:
                         logger.info("Новый подписчик: %s", cid)
-                        # Приветственное сообщение новому подписчику
                         await self._send_to_chat(
-                            cid,
+                            int(cid),
                             "⚡️ <b>Добро пожаловать в Crypto Sentiment Bot</b>\n\n"
                             "Ты подписан на AI-сигналы по мемкоинам Solana.\n\n"
                             "▸ Сигналы на вход в позицию\n"
@@ -110,34 +112,57 @@ class TelegramNotifier:
                             "Отписаться — /stop",
                         )
 
-                elif cid and text.strip().startswith("/stop"):
-                    if cid in self._subscribers:
-                        self._subscribers.discard(cid)
-                        logger.info("Подписчик отписался: %s", cid)
-                        await self._send_to_chat(
-                            cid,
-                            "— Ты отписан. /start чтобы вернуться.",
-                        )
+                elif text.startswith("/stop"):
+                    await self._data.subscribers.disable(int(cid))
+                    logger.info("Подписчик отписался: %s", cid)
+                    await self._send_to_chat(
+                        int(cid),
+                        "— Ты отписан. /start чтобы вернуться.",
+                    )
 
-            if results:
-                self._save_subscribers()
+            if max_id > last_id:
+                await self._data.subscribers.set_last_update_id(max_id)
 
         except httpx.HTTPError as exc:
             logger.warning("Ошибка при получении обновлений Telegram: %s", exc)
 
     async def ensure_chat_id(self) -> bool:
-        """Проверяем наличие подписчиков, подтягиваем новых."""
+        """Проверяем есть ли подписчики; пытаемся подтянуть новых."""
+        # Если в конфиге был задан fallback_chat_id — добавим его как подписчика
+        if self.fallback_chat_id:
+            try:
+                await self._data.subscribers.add(int(self.fallback_chat_id))
+            except (TypeError, ValueError):
+                pass
         await self.poll_new_subscribers()
-        if self._subscribers:
+        chats = await self._data.subscribers.list_chat_ids(only_enabled=True)
+        if chats:
             return True
-
-        logger.warning(
-            "Нет подписчиков. Отправьте /start боту в Telegram!"
-        )
+        logger.warning("Нет подписчиков. Отправьте /start боту в Telegram!")
         return False
 
-    async def _send_to_chat(self, chat_id: str, text: str, parse_mode: str = "HTML") -> bool:
-        """Отправка сообщения в конкретный чат."""
+    # ───────────── Отправка ─────────────
+
+    async def notify_admin_error(self, error_text: str) -> None:
+        admins = await self._data.subscribers.admin_chat_ids()
+        if not admins and self.fallback_admin_chat_id:
+            try:
+                admins = [int(self.fallback_admin_chat_id)]
+            except (TypeError, ValueError):
+                admins = []
+        if not admins:
+            logger.debug("admin_chat_id не задан — ошибка не отправлена")
+            return
+        safe = html.escape(error_text[:500])
+        msg = (
+            f"⛔ <b>ОШИБКА БОТА</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"<code>{safe}</code>"
+        )
+        for cid in admins:
+            await self._send_to_chat(cid, msg)
+
+    async def _send_to_chat(self, chat_id: int, text: str, parse_mode: str = "HTML") -> bool:
         try:
             resp = await self._http.post(
                 f"{self._base}/sendMessage",
@@ -148,6 +173,9 @@ class TelegramNotifier:
                     "disable_web_page_preview": True,
                 },
             )
+            if resp.status_code == 403:
+                await self._data.subscribers.mark_blocked(chat_id)
+                return False
             resp.raise_for_status()
             return True
         except httpx.HTTPError as exc:
@@ -155,41 +183,19 @@ class TelegramNotifier:
             return False
 
     async def send_message(self, text: str, parse_mode: str = "HTML") -> bool:
-        """Рассылка сообщения всем подписчикам."""
+        """Рассылка всем активным подписчикам."""
         await self.poll_new_subscribers()
-
-        if not self._subscribers:
+        chats = await self._data.subscribers.list_chat_ids(only_enabled=True)
+        if not chats:
             logger.warning("Нет подписчиков для рассылки")
             return False
+        any_ok = False
+        for cid in chats:
+            if await self._send_to_chat(cid, text, parse_mode):
+                any_ok = True
+        return any_ok
 
-        success = False
-        dead_subscribers: set[str] = set()
-
-        for chat_id in self._subscribers:
-            try:
-                resp = await self._http.post(
-                    f"{self._base}/sendMessage",
-                    json={
-                        "chat_id": chat_id,
-                        "text": text,
-                        "parse_mode": parse_mode,
-                        "disable_web_page_preview": True,
-                    },
-                )
-                if resp.status_code == 403:
-                    dead_subscribers.add(chat_id)
-                    logger.info("Подписчик %s заблокировал бота, удаляю", chat_id)
-                else:
-                    resp.raise_for_status()
-                    success = True
-            except httpx.HTTPError as exc:
-                logger.warning("Ошибка отправки в %s: %s", chat_id, exc)
-
-        if dead_subscribers:
-            self._subscribers -= dead_subscribers
-            self._save_subscribers()
-
-        return success
+    # ───────────── Форматирование (без изменений по содержанию) ─────────────
 
     def format_signal(
         self,
@@ -209,16 +215,13 @@ class TelegramNotifier:
         source: str = "",
         weak: bool = False,
     ) -> str:
-        """Форматирование сигнала на покупку.
-        weak=True — AI сказал BUY, но наши доп.фильтры отсекли (информационный сигнал)."""
         risk_map = {
-            "LOW": ("◉ Низкий", "low"),
-            "MEDIUM": ("◉ Средний", "med"),
-            "HIGH": ("◉ Высокий", "high"),
-            "EXTREME": ("◉ Критический", "ext"),
+            "LOW": "◉ Низкий",
+            "MEDIUM": "◉ Средний",
+            "HIGH": "◉ Высокий",
+            "EXTREME": "◉ Критический",
         }
-        risk_text, _ = risk_map.get(risk_level, ("◉ Неизвестно", "?"))
-
+        risk_text = risk_map.get(risk_level, "◉ Неизвестно")
         short_addr = f"{address[:6]}...{address[-4:]}"
         dexscreener_url = f"https://dexscreener.com/solana/{address}"
         safe_reasoning = html.escape(reasoning[:200])
@@ -271,21 +274,18 @@ class TelegramNotifier:
         pnl_usd: float,
         pnl_pct: float,
     ) -> str:
-        """Форматирование сигнала на продажу."""
         if pnl_usd >= 0:
             header = "▲ ТЕЙК-ПРОФИТ"
         else:
             header = "▼ СТОП-ЛОСС"
-
         safe_symbol = html.escape(symbol)
-
         return (
             f"{'＋' if pnl_usd >= 0 else '－'} <b>{header} │ ${safe_symbol}</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
             f"▸ Вход: <code>${entry_price:.10f}</code>\n"
             f"▸ Выход: <code>${exit_price:.10f}</code>\n"
             f"▸ P&L: <b>${pnl_usd:+.4f}</b> ({pnl_pct:+.1f}%)\n"
+            f"▸ Причина: <code>{html.escape(reason)}</code>\n"
         )
 
     def format_startup(
@@ -295,19 +295,12 @@ class TelegramNotifier:
         budget: float,
         open_positions: int,
     ) -> str:
-        """Форматирование сообщения о запуске."""
-        if dry_run:
-            mode = "DRY RUN (только сигналы)"
-        else:
-            mode = "LIVE (реальная торговля)"
-
+        mode = "DRY RUN (только сигналы)" if dry_run else "LIVE (реальная торговля)"
         return (
             f"⚡️ <b>Бот запущен</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
             f"▸ Режим: {mode}\n"
             f"▸ Источники: {', '.join(sources)}\n"
             f"▸ Бюджет: ${budget:.0f}\n"
             f"▸ Позиции: {open_positions}\n"
-            f"▸ Подписчики: {len(self._subscribers)}"
         )
